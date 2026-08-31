@@ -23,13 +23,15 @@ def _make_trace(
     now = time.time()
     steps = []
     for i in range(num_steps):
-        steps.append(TraceStep(
-            step_type=StepType.GENERATE if i % 2 == 0 else StepType.TOOL_CALL,
-            timestamp=now + i * 0.1,
-            duration_seconds=0.1 * (i + 1),
-            input={"model": model} if i % 2 == 0 else {"tool": "calculator"},
-            output={"tokens": 50} if i % 2 == 0 else {"success": True},
-        ))
+        steps.append(
+            TraceStep(
+                step_type=StepType.GENERATE if i % 2 == 0 else StepType.TOOL_CALL,
+                timestamp=now + i * 0.1,
+                duration_seconds=0.1 * (i + 1),
+                input={"model": model} if i % 2 == 0 else {"tool": "calculator"},
+                output={"tokens": 50} if i % 2 == 0 else {"success": True},
+            )
+        )
     trace = Trace(
         query=query,
         agent=agent,
@@ -52,6 +54,23 @@ class TestTraceStore:
         store = TraceStore(tmp_path / "test.db")
         assert store.count() == 0
         store.close()
+
+    def test_expands_user_in_db_path(
+        self,
+        tmp_path: Path,
+        monkeypatch,
+    ) -> None:
+        home = tmp_path / "home"
+        cwd = tmp_path / "cwd"
+        cwd.mkdir()
+        monkeypatch.setenv("HOME", str(home))
+        monkeypatch.chdir(cwd)
+
+        store = TraceStore("~/.openjarvis/traces.db")
+        store.close()
+
+        assert (home / ".openjarvis" / "traces.db").exists()
+        assert not (cwd / "~").exists()
 
     def test_save_and_get(self, tmp_path: Path) -> None:
         store = TraceStore(tmp_path / "test.db")

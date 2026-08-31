@@ -12,9 +12,18 @@ import os
 import platform
 import shutil
 import subprocess
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, is_dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Dict, List, Optional
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    Dict,
+    List,
+    Optional,
+    get_args,
+    get_origin,
+    get_type_hints,
+)
 
 from openjarvis.core.paths import (
     ConfigurationError,
@@ -439,6 +448,26 @@ class GemmaCppEngineConfig:
 
 
 @dataclass(slots=True)
+class AfmEngineConfig:
+    """Per-engine config for in-process Apple Foundation Models.
+
+    No ``host``: this engine runs the SDK in-process rather than talking to a
+    server. (The separate ``apple_fm`` engine does have a host — it speaks to
+    the FastAPI shim.)
+    """
+
+    # Standing instructions applied to every session, on top of any system
+    # message in the request.
+    instructions: str = ""
+    # "general" or "content_tagging".
+    use_case: str = "general"
+    # "default" or "permissive_content_transformations".
+    guardrails: str = "default"
+    # "greedy" (reproducible, the default here) or "random" (the SDK default).
+    sampling: str = "greedy"
+
+
+@dataclass(slots=True)
 class LemonadeEngineConfig:
     """Per-engine config for Lemonade."""
 
@@ -460,6 +489,7 @@ class EngineConfig:
     nexa: NexaEngineConfig = field(default_factory=NexaEngineConfig)
     uzu: UzuEngineConfig = field(default_factory=UzuEngineConfig)
     apple_fm: AppleFmEngineConfig = field(default_factory=AppleFmEngineConfig)
+    afm: AfmEngineConfig = field(default_factory=AfmEngineConfig)
     gemma_cpp: GemmaCppEngineConfig = field(default_factory=GemmaCppEngineConfig)
     lemonade: LemonadeEngineConfig = field(default_factory=LemonadeEngineConfig)
 
@@ -578,6 +608,11 @@ class IntelligenceConfig:
     """The model — identity, paths, quantization, and generation defaults."""
 
     default_model: str = ""
+    # Optional per-CLI preset (used when ``-m`` omitted or ``-m smart``).
+    model_chat: str = ""
+    model_short: str = ""
+    model_long: str = ""
+    model_code: str = ""
     fallback_model: str = ""
     model_path: str = ""  # Local weights (HF repo, GGUF file, etc.)
     checkpoint_path: str = ""  # Checkpoint/adapter path
@@ -591,6 +626,14 @@ class IntelligenceConfig:
     top_k: int = 40
     repetition_penalty: float = 1.0
     stop_sequences: str = ""  # Comma-separated stop strings
+
+
+@dataclass(slots=True)
+class DeepResearchConfig:
+    """Planner settings for the web Deep Research endpoint."""
+
+    engine: str = ""  # Empty means use the active chat engine.
+    model: str = ""  # Empty means use the active chat model.
 
 
 @dataclass(slots=True)
@@ -949,6 +992,112 @@ class MCPConfig:
     servers: str = ""  # JSON list of MCP server configs
 
 
+_MAX_EXTERNAL_JSON_BYTES = 4 * 1024 * 1024
+
+
+def resolve_json_or_file(raw: str, config_dir: Path) -> Any:
+    """Resolve a config value that is either inline JSON or a path to a JSON file.
+
+    Parameters
+    ----------
+    raw:
+        Either a JSON string (starts with '[' or '{') or a file path
+        to a .json file containing the data.
+    config_dir:
+        Directory of config.toml, used to resolve relative file paths.
+
+    Returns
+    -------
+    Parsed JSON value (dict, list, etc.), or ``None`` if *raw* is empty.
+
+    Raises
+    ------
+    ValueError: If a relative path escapes the config directory.
+    FileNotFoundError: If the referenced file does not exist.
+    json.JSONDecodeError: If the JSON content is malformed.
+    """
+    import json
+
+    if not isinstance(raw, str):
+        raise TypeError("JSON config value must be a string")
+
+    stripped = raw.strip()
+    if not stripped:
+        return None
+
+    # Inline JSON
+    if stripped.startswith("[") or stripped.startswith("{"):
+        return json.loads(stripped)
+
+    # File path reference
+    file_path = Path(stripped).expanduser()
+    was_relative = not file_path.is_absolute()
+    if was_relative:
+        file_path = config_dir / file_path
+
+    resolved = file_path.resolve()
+
+    # Security check: relative paths must not escape the config directory
+    if was_relative:
+        config_resolved = config_dir.expanduser().resolve()
+        try:
+            resolved.relative_to(config_resolved)
+        except ValueError as exc:
+            raise ValueError(
+                f"Path '{stripped}' resolves to '{resolved}' which is outside "
+                f"the config directory '{config_resolved}'"
+            ) from exc
+
+    if not resolved.exists():
+        raise FileNotFoundError(
+            f"MCP config file not found: {resolved} (from '{stripped}')"
+        )
+    if not resolved.is_file():
+        raise ValueError(f"JSON config path is not a regular file: {resolved}")
+    if resolved.stat().st_size > _MAX_EXTERNAL_JSON_BYTES:
+        raise ValueError(
+            f"JSON config file exceeds {_MAX_EXTERNAL_JSON_BYTES} bytes: {resolved}"
+        )
+
+    content = resolved.read_text(encoding="utf-8")
+    return json.loads(content)
+
+
+def resolve_mcp_servers(raw: str, config_dir: Path) -> list[dict[str, Any]]:
+    """Resolve MCP server configuration from inline JSON or an external file.
+
+    Wraps :func:`resolve_json_or_file` with MCP-specific validation:
+    a single server object ``{...}`` is automatically wrapped in a list,
+    and the result must be a ``list``.
+    """
+    import json
+
+    result = resolve_json_or_file(raw, config_dir)
+    if result is None:
+        return []
+    if isinstance(result, dict):
+        result = [result]
+    if not isinstance(result, list):
+        raise ValueError(
+            "MCP servers config must be a JSON array or object, "
+            f"got {type(result).__name__}"
+        )
+
+    servers: list[dict[str, Any]] = []
+    for index, server in enumerate(result):
+        if isinstance(server, str):
+            try:
+                server = json.loads(server)
+            except json.JSONDecodeError as exc:
+                raise ValueError(
+                    f"MCP server entry {index} is not a valid JSON object"
+                ) from exc
+        if not isinstance(server, dict):
+            raise ValueError(f"MCP server entry {index} must be a JSON object")
+        servers.append(server)
+    return servers
+
+
 @dataclass(slots=True)
 class BrowserConfig:
     """Browser automation settings (Playwright)."""
@@ -1037,6 +1186,12 @@ class TelemetryConfig:
     gpu_metrics: bool = False
     gpu_poll_interval_ms: int = 50
     energy_vendor: str = ""  # auto-detect or force "nvidia"/"amd"/"apple"/"cpu_rapl"
+    # Permit a modelled energy estimate when no hardware counters are
+    # readable. Off by default: an estimate written to the telemetry DB is
+    # indistinguishable from a measurement at query time except via
+    # `energy_method`, and on Apple Silicon the estimate is a function of
+    # wall-clock alone, so it cannot tell an idle window from a busy one.
+    allow_energy_estimates: bool = False
     warmup_samples: int = 0
     steady_state_window: int = 5
     steady_state_threshold: float = 0.05
@@ -1578,6 +1733,7 @@ class JarvisConfig:
     hardware: HardwareInfo = field(default_factory=HardwareInfo)
     engine: EngineConfig = field(default_factory=EngineConfig)
     intelligence: IntelligenceConfig = field(default_factory=IntelligenceConfig)
+    deep_research: DeepResearchConfig = field(default_factory=DeepResearchConfig)
     learning: LearningConfig = field(default_factory=LearningConfig)
     tools: ToolsConfig = field(default_factory=ToolsConfig)
     agent: AgentConfig = field(default_factory=AgentConfig)
@@ -1603,6 +1759,15 @@ class JarvisConfig:
     digest: DigestConfig = field(default_factory=DigestConfig)
     proactive: ProactiveConfig = field(default_factory=ProactiveConfig)
     mining: Optional["MiningConfig"] = None
+
+    @property
+    def _config_dir(self) -> Path:
+        """Directory containing the loaded config, or the env-aware default."""
+        return self.__dict__.get("_config_source_dir", get_config_dir())
+
+    @_config_dir.setter
+    def _config_dir(self, value: Path) -> None:
+        self.__dict__["_config_source_dir"] = Path(value)
 
     @property
     def memory(self) -> StorageConfig:
@@ -1701,10 +1866,16 @@ def _apply_toml_section(target: Any, section: Dict[str, Any]) -> None:
     """Overlay TOML key/value pairs onto a dataclass instance.
 
     Recursively handles nested dicts when the target attribute is itself
-    a dataclass.  Normalises TOML arrays to comma-separated strings — both
-    for dataclass fields annotated as ``str`` and for backward-compat
-    property setters that expect string input.
+    a dataclass, including dict entries in lists of dataclasses.  Normalises
+    TOML arrays to comma-separated strings — both for dataclass fields annotated
+    as ``str`` and for backward-compat property setters that expect string input.
     """
+    try:
+        type_hints = get_type_hints(type(target))
+    except (NameError, TypeError):
+        # Some config types contain optional runtime-only forward references.
+        type_hints = {}
+
     for key, value in section.items():
         if hasattr(target, key):
             if isinstance(value, dict):
@@ -1719,14 +1890,35 @@ def _apply_toml_section(target: Any, section: Dict[str, Any]) -> None:
                 # property setters (e.g. reward_weights, default_tools).
                 if isinstance(value, list):
                     is_str_field = False
+                    item_dataclass = None
                     if hasattr(target, "__dataclass_fields__"):
                         field_obj = target.__dataclass_fields__.get(key)
-                        if field_obj is not None and field_obj.type in ("str", str):
-                            is_str_field = True
-                        elif field_obj is None:
+                        if field_obj is not None:
+                            field_type = type_hints.get(key, field_obj.type)
+                            type_args = get_args(field_type)
+                            if (
+                                get_origin(field_type) is list
+                                and len(type_args) == 1
+                                and is_dataclass(type_args[0])
+                            ):
+                                item_dataclass = type_args[0]
+                            elif field_obj.type in ("str", str):
+                                is_str_field = True
+                        else:
                             # Property, not a real field — normalise to string
                             is_str_field = True
-                    if is_str_field:
+
+                    if item_dataclass is not None:
+                        converted = []
+                        for item in value:
+                            if isinstance(item, dict):
+                                nested = item_dataclass()
+                                _apply_toml_section(nested, item)
+                                converted.append(nested)
+                            else:
+                                converted.append(item)
+                        value = converted
+                    elif is_str_field:
                         value = ",".join(str(v) for v in value)
                 setattr(target, key, value)
 
@@ -1822,11 +2014,12 @@ def load_config(path: Optional[Path] = None) -> JarvisConfig:
     cfg.engine.default = recommend_engine(hw)
 
     if path is not None:
-        config_path = Path(path)
+        config_path = Path(path).expanduser().resolve()
     elif os.environ.get("OPENJARVIS_CONFIG"):
         config_path = Path(os.environ["OPENJARVIS_CONFIG"]).expanduser().resolve()
     else:
         config_path = get_config_path()
+    cfg._config_dir = config_path.parent
     if config_path.exists():
         with open(config_path, "rb") as fh:
             data = tomllib.load(fh)
@@ -1839,6 +2032,7 @@ def load_config(path: Optional[Path] = None) -> JarvisConfig:
         top_sections = (
             "engine",
             "intelligence",
+            "deep_research",
             "learning",
             "agent",
             "server",
@@ -2006,6 +2200,10 @@ max_tokens = 1024
 # top_k = 40
 # repetition_penalty = 1.0
 # stop_sequences = ""
+
+# [deep_research]
+# engine = ""                  # empty = use [engine].default
+# model = ""                   # empty = use [intelligence].default_model
 
 [agent]
 default_agent = "simple"
@@ -2177,6 +2375,7 @@ __all__ = [
     "DEFAULT_CONFIG_DIR",
     "DEFAULT_CONFIG_PATH",
     "DiscordChannelConfig",
+    "DeepResearchConfig",
     "get_cache_dir",
     "get_config_dir",
     "get_config_path",
