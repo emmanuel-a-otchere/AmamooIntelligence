@@ -4,7 +4,8 @@
   <p><i>Personal On-device Intelligence (PoDi).</i></p>
 
   <p>
-    <a href="https://scalingintelligence.stanford.edu/blogs/openjarvis/"><img src="https://img.shields.io/badge/project-OpenJarvis-blue" alt="Project"></a>
+    <a href="https://arxiv.org/abs/2605.17172"><img src="https://img.shields.io/badge/arXiv-2605.17172-b31b1b.svg" alt="arXiv"></a>
+    <a href="https://openjarvis.stanford.edu/"><img src="https://img.shields.io/badge/project-OpenJarvis-blue" alt="Project"></a>
     <a href="https://open-jarvis.github.io/OpenJarvis/"><img src="https://img.shields.io/badge/docs-mkdocs-blue" alt="Docs"></a>
     <img src="https://img.shields.io/badge/python-%3E%3D3.10-blue" alt="Python">
     <img src="https://img.shields.io/badge/license-Apache%202.0-green" alt="License">
@@ -23,7 +24,7 @@
 
 > **[Documentation](https://open-jarvis.github.io/OpenJarvis/)**
 >
-> **[Project Site](https://scalingintelligence.stanford.edu/blogs/openjarvis/)**
+> **[Project Site](https://openjarvis.stanford.edu/)**
 >
 > **[Paper](https://arxiv.org/abs/2605.17172)**
 >
@@ -83,7 +84,7 @@ Platform-specific notes (WSL2 setup, native-Windows scheduled-task service, desk
 
 ```bash
 jarvis                          # start chatting (default: chat-simple)
-jarvis init --preset <name>     # switch to a starter config
+jarvis init --preset <name> --force  # replace config with a starter preset
 ```
 
 > Prefix `jarvis ...` with `uv run`, or `source .venv/bin/activate` first.
@@ -99,7 +100,7 @@ jarvis init --preset <name>     # switch to a starter config
 Example:
 
 ```bash
-jarvis init --preset morning-digest-mac
+jarvis init --preset morning-digest-mac --force
 jarvis connect gdrive          # one OAuth covers Gmail / Calendar / Tasks
 jarvis digest --fresh          # generate and play your first briefing
 ```

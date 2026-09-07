@@ -14,9 +14,9 @@ skipped if the server is unreachable.
 from __future__ import annotations
 
 import os
-import socket
 from pathlib import Path
 
+import httpx
 import pytest
 
 from openjarvis.tools.storage.dense import (
@@ -25,18 +25,56 @@ from openjarvis.tools.storage.dense import (
     chunk_markdown,
     dedupe_chunks,
 )
+from openjarvis.tools.storage.embeddings import OllamaEmbedder
 
 _FIXTURE_DIR = Path(__file__).resolve().parents[2] / "fixtures" / "docs"
-_OLLAMA_HOST = os.environ.get("OLLAMA_HOST", "localhost")
-_OLLAMA_PORT = int(os.environ.get("OLLAMA_PORT", "11434"))
+_EMBED_MODEL = "nomic-embed-text"
+
+
+def _ollama_base_url() -> str:
+    """Resolve the Ollama base URL from ``OLLAMA_HOST``.
+
+    The project documents ``OLLAMA_HOST`` as a full URL
+    (``http://<remote-ip>:11434``), but Ollama's own convention also
+    allows bare ``host`` / ``host:port`` forms — accept all three so
+    the probe and the embedder under test agree on one endpoint.
+    """
+    host = os.environ.get("OLLAMA_HOST", "")
+    if not host:
+        return "http://localhost:11434"
+    if host.startswith(("http://", "https://")):
+        return host.rstrip("/")
+    if ":" in host:
+        return f"http://{host}"
+    return f"http://{host}:11434"
 
 
 def _ollama_up() -> bool:
+    """True only if Ollama is reachable *and* the embed model is pulled.
+
+    A bare TCP connect isn't enough — a machine can run Ollama for chat
+    models without ever having pulled ``nomic-embed-text``, which makes
+    ``/api/embed`` 404 instead of the tests skipping as intended.
+    """
     try:
-        with socket.create_connection((_OLLAMA_HOST, _OLLAMA_PORT), timeout=1.0):
-            return True
-    except OSError:
+        resp = httpx.get(f"{_ollama_base_url()}/api/tags", timeout=1.0)
+        resp.raise_for_status()
+        models = {m.get("model", "") for m in resp.json().get("models", [])}
+        return any(m.startswith(_EMBED_MODEL) for m in models)
+    except (httpx.HTTPError, ValueError):
         return False
+
+
+def _make_backend() -> DenseMemory:
+    """DenseMemory wired to the same Ollama endpoint the probe checked.
+
+    ``DenseMemory()`` alone would build an ``OllamaEmbedder`` with its
+    hard-coded localhost default, so a remote ``OLLAMA_HOST`` could pass
+    the probe and then have every test call the wrong server.
+    """
+    return DenseMemory(
+        embedder=OllamaEmbedder(model=_EMBED_MODEL, base_url=_ollama_base_url())
+    )
 
 
 ollama_required = pytest.mark.skipif(
@@ -46,6 +84,65 @@ ollama_required = pytest.mark.skipif(
         "(start `ollama serve` then `ollama pull nomic-embed-text`)"
     ),
 )
+
+
+# ---------------------------------------------------------------------------
+# Skip-guard unit tests (no Ollama required)
+# ---------------------------------------------------------------------------
+
+
+class _FakeTagsResponse:
+    def __init__(self, payload: dict) -> None:
+        self._payload = payload
+
+    def raise_for_status(self) -> None:
+        pass
+
+    def json(self) -> dict:
+        return self._payload
+
+
+class TestOllamaProbe:
+    def test_base_url_accepts_all_documented_forms(self, monkeypatch):
+        cases = {
+            "http://remote:11434": "http://remote:11434",
+            "http://remote:11434/": "http://remote:11434",
+            "https://ollama.internal": "https://ollama.internal",
+            "remote:8080": "http://remote:8080",
+            "remote": "http://remote:11434",
+        }
+        for raw, expected in cases.items():
+            monkeypatch.setenv("OLLAMA_HOST", raw)
+            assert _ollama_base_url() == expected, raw
+        monkeypatch.delenv("OLLAMA_HOST", raising=False)
+        assert _ollama_base_url() == "http://localhost:11434"
+
+    def test_probe_false_when_server_down(self, monkeypatch):
+        def _refuse(url, timeout):
+            raise httpx.ConnectError("connection refused")
+
+        monkeypatch.setattr(httpx, "get", _refuse)
+        assert _ollama_up() is False
+
+    def test_probe_false_when_model_missing(self, monkeypatch):
+        monkeypatch.setattr(
+            httpx,
+            "get",
+            lambda url, timeout: _FakeTagsResponse({"models": [{"model": "llama3"}]}),
+        )
+        assert _ollama_up() is False
+
+    def test_probe_true_with_tagged_model_on_configured_url(self, monkeypatch):
+        monkeypatch.setenv("OLLAMA_HOST", "http://remote:9999")
+        seen = {}
+
+        def _get(url, timeout):
+            seen["url"] = url
+            return _FakeTagsResponse({"models": [{"model": "nomic-embed-text:latest"}]})
+
+        monkeypatch.setattr(httpx, "get", _get)
+        assert _ollama_up() is True
+        assert seen["url"] == "http://remote:9999/api/tags"
 
 
 # ---------------------------------------------------------------------------
@@ -60,8 +157,7 @@ class TestChunkMarkdown:
 
     def test_single_section_without_splits(self):
         md = (
-            "# Title\n\n"
-            "Some body paragraph with a few sentences. Enough to be a chunk."
+            "# Title\n\nSome body paragraph with a few sentences. Enough to be a chunk."
         )
         chunks = chunk_markdown(md, source="t.md")
         assert len(chunks) == 1
@@ -127,6 +223,20 @@ class TestChunkMarkdown:
 
 def _mk(content: str, source: str) -> MdChunk:
     return MdChunk(content=f"Header\n\n{content}", source=source, breadcrumb="Header")
+
+
+class _FakeEmbedder:
+    def embed(self, texts):
+        import numpy as np
+
+        vectors = []
+        for text in texts:
+            text = text.lower().strip()
+            seed = sum(ord(ch) for ch in text) % 3
+            vec = [0.0, 0.0, 0.0]
+            vec[seed] = 1.0
+            vectors.append(vec)
+        return np.asarray(vectors, dtype=float)
 
 
 class TestDedupeChunks:
@@ -203,8 +313,7 @@ class TestDedupeChunks:
         chunks = [_mk(a, "a.md"), _mk(b, "b.md"), _mk(c, "c.md")]
         survivors, report = dedupe_chunks(chunks)
         assert len(survivors) == 1, (
-            f"got {len(survivors)} survivors — "
-            "expected single cluster from boilerplate"
+            f"got {len(survivors)} survivors — expected single cluster from boilerplate"
         )
         assert report.removed_count == 2
 
@@ -274,6 +383,99 @@ class TestDedupeChunks:
         assert report.output_count + report.removed_count == report.input_count
 
 
+def test_dense_backend_delete_is_soft_and_live_count_accurate():
+    backend = DenseMemory(embedder=_FakeEmbedder())
+    doc_a = backend.store("alpha")
+    doc_b = backend.store("beta")
+
+    assert backend.count() == 2
+    assert backend.delete(doc_a) is True
+    assert backend.count() == 1
+    assert backend.delete(doc_a) is False
+
+    hits = backend.retrieve("beta", top_k=5)
+    assert hits
+    assert hits[0].metadata["doc_id"] == doc_b
+
+
+def test_dense_delete_compacts_at_named_tombstone_threshold():
+    backend = DenseMemory(embedder=_FakeEmbedder())
+    doc_ids = backend.store_many([f"doc-{i}" for i in range(8)])
+
+    assert backend.delete(doc_ids[0]) is True
+    assert backend._matrix.shape[0] == 8
+    assert backend.delete(doc_ids[1]) is True
+
+    assert backend.count() == 6
+    assert backend._matrix.shape[0] == 6
+    assert backend._active == [True] * 6
+    assert set(backend._id_to_index) == set(doc_ids[2:])
+
+
+def test_dense_delete_all_resets_every_internal_collection():
+    backend = DenseMemory(embedder=_FakeEmbedder())
+    doc_ids = backend.store_many(["alpha", "beta", "gamma"])
+
+    assert all(backend.delete(doc_id) for doc_id in doc_ids)
+
+    assert backend.count() == 0
+    assert backend._matrix is None
+    assert backend._contents == []
+    assert backend._sources == []
+    assert backend._metadatas == []
+    assert backend._doc_ids == []
+    assert backend._active == []
+    assert backend._id_to_index == {}
+    assert backend.retrieve("alpha") == []
+
+
+def test_dense_retrieve_masks_tombstones_without_copying_matrix_rows():
+    import numpy as np
+
+    class _NoRowIndexMatrix:
+        def __init__(self, matrix):
+            self._matrix = matrix
+            self.shape = matrix.shape
+
+        def __matmul__(self, other):
+            return self._matrix @ other
+
+        def __getitem__(self, key):
+            raise AssertionError("retrieve must not advanced-index the matrix")
+
+    backend = DenseMemory(embedder=_FakeEmbedder())
+    doc_ids = backend.store_many([f"doc-{i}" for i in range(8)])
+    deleted_id = doc_ids[0]
+    assert backend.delete(deleted_id)
+    backend._matrix = _NoRowIndexMatrix(np.asarray(backend._matrix))
+
+    hits = backend.retrieve("doc-0", top_k=20)
+
+    assert len(hits) == 7
+    assert deleted_id not in {hit.metadata["doc_id"] for hit in hits}
+
+
+def test_dense_concurrent_delete_and_retrieve_preserve_consistent_state():
+    from concurrent.futures import ThreadPoolExecutor
+
+    backend = DenseMemory(embedder=_FakeEmbedder())
+    doc_ids = backend.store_many([f"doc-{i}" for i in range(64)])
+    to_delete = doc_ids[:32]
+
+    with ThreadPoolExecutor(max_workers=12) as pool:
+        delete_futures = [pool.submit(backend.delete, doc_id) for doc_id in to_delete]
+        read_futures = [
+            pool.submit(backend.retrieve, "doc-63", top_k=64) for _ in range(32)
+        ]
+
+    assert all(future.result() is True for future in delete_futures)
+    assert all(isinstance(future.result(), list) for future in read_futures)
+    assert backend.count() == 32
+    assert {
+        hit.metadata["doc_id"] for hit in backend.retrieve("doc-63", top_k=64)
+    } == set(doc_ids[32:])
+
+
 # ---------------------------------------------------------------------------
 # Retrieval quality tests (require Ollama + nomic-embed-text)
 # ---------------------------------------------------------------------------
@@ -285,7 +487,7 @@ def indexed_backend():
     if not _ollama_up():
         pytest.skip("Ollama not reachable")
 
-    backend = DenseMemory()
+    backend = _make_backend()
     md_files = sorted(_FIXTURE_DIR.glob("*.md"))
     assert md_files, f"no fixtures at {_FIXTURE_DIR}"
 
@@ -340,14 +542,16 @@ def test_paraphrase_matches_semantically(indexed_backend):
     facts we need (CPU-only, llama.cpp).
     """
     results = indexed_backend.retrieve(
-        "can I run this on a laptop without a gpu?", top_k=3,
+        "can I run this on a laptop without a gpu?",
+        top_k=3,
     )
     assert results, "expected at least one hit"
     # Top-3 should all be from the topical docs (engines.md or hardware.md)
     topical = {r.source for r in results[:3]}
-    assert topical <= {"engines.md", "hardware.md"}, (
-        f"off-topic sources in top-3: {topical}"
-    )
+    assert topical <= {
+        "engines.md",
+        "hardware.md",
+    }, f"off-topic sources in top-3: {topical}"
     top_lc = results[0].content.lower()
     assert "llama.cpp" in top_lc or "cpu" in top_lc
 
@@ -356,7 +560,8 @@ def test_paraphrase_matches_semantically(indexed_backend):
 def test_engine_query_finds_engines_doc(indexed_backend):
     """Semantic query about inference engines should find engines.md."""
     results = indexed_backend.retrieve(
-        "which backend is best for high throughput serving?", top_k=3,
+        "which backend is best for high throughput serving?",
+        top_k=3,
     )
     assert results
     assert results[0].source == "engines.md"
@@ -452,7 +657,7 @@ def test_score_distribution_vs_threshold(indexed_backend, capsys):
 class TestDenseMemoryAPI:
     @ollama_required
     def test_store_and_delete(self):
-        backend = DenseMemory()
+        backend = _make_backend()
         doc_id = backend.store("the cat sat on the mat", source="a.txt")
         assert backend.count() == 1
         hits = backend.retrieve("where is the cat", top_k=1)
@@ -463,12 +668,12 @@ class TestDenseMemoryAPI:
 
     @ollama_required
     def test_empty_retrieve(self):
-        backend = DenseMemory()
+        backend = _make_backend()
         assert backend.retrieve("anything", top_k=3) == []
 
     @ollama_required
     def test_clear(self):
-        backend = DenseMemory()
+        backend = _make_backend()
         backend.store("foo")
         backend.store("bar")
         backend.clear()

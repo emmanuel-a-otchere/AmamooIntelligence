@@ -19,6 +19,7 @@ from openjarvis.agents.prompt_loader import (
 from openjarvis.core.events import EventBus
 from openjarvis.core.registry import AgentRegistry
 from openjarvis.core.types import Message, Role, ToolCall, ToolResult
+from openjarvis.engine._base import estimate_prompt_tokens
 from openjarvis.engine._stubs import InferenceEngine
 from openjarvis.tools._stubs import BaseTool, build_tool_descriptions
 
@@ -74,6 +75,9 @@ class NativeOpenHandsAgent(ToolUsingAgent):
         max_tokens: Optional[int] = None,
         interactive: bool = False,
         confirm_callback=None,
+        capability_policy: Optional[Any] = None,
+        agent_id: Optional[str] = None,
+        rate_limiter: Optional[Any] = None,
     ) -> None:
         super().__init__(
             engine,
@@ -85,10 +89,12 @@ class NativeOpenHandsAgent(ToolUsingAgent):
             max_tokens=max_tokens,
             interactive=interactive,
             confirm_callback=confirm_callback,
+            capability_policy=capability_policy,
+            agent_id=agent_id,
+            rate_limiter=rate_limiter,
         )
 
-    @staticmethod
-    def _expand_urls(text: str) -> tuple[str, bool]:
+    def _expand_urls(self, text: str) -> tuple[str, bool]:
         """If the user message contains a URL, fetch it and inline the content.
 
         Returns (possibly_expanded_text, was_expanded).
@@ -100,9 +106,21 @@ class NativeOpenHandsAgent(ToolUsingAgent):
             return text, False
         url = url_match.group(0).rstrip(".,;)")
         try:
+            from openjarvis.security.runtime import execute_secured_tool
             from openjarvis.tools.web_search import WebSearchTool
 
-            content = WebSearchTool._fetch_url(url, max_chars=4000)
+            executor = self._executor
+            result = execute_secured_tool(
+                WebSearchTool(),
+                {"query": url},
+                bus=getattr(executor, "_bus", None),
+                capability_policy=getattr(executor, "_capability_policy", None),
+                rate_limiter=getattr(executor, "_rate_limiter", None),
+                agent_id=getattr(executor, "_agent_id", self.agent_id),
+            )
+            if not result.success:
+                return text, False
+            content = result.content[:4000]
             header = f"\n\n--- Content from {url} ---\n"
             footer = "\n--- End of content ---\n"
             expanded = text.replace(url, f"{header}{content}{footer}")
@@ -116,8 +134,7 @@ class NativeOpenHandsAgent(ToolUsingAgent):
         max_prompt_tokens: int = 3000,
     ) -> list[Message]:
         """Truncate messages if estimated token count exceeds limit."""
-        total_chars = sum(len(m.content) for m in messages)
-        estimated_tokens = total_chars // 4
+        estimated_tokens = estimate_prompt_tokens(messages)
         if estimated_tokens <= max_prompt_tokens:
             return messages
         # Find the last user message and truncate its content
@@ -125,7 +142,7 @@ class NativeOpenHandsAgent(ToolUsingAgent):
             if messages[i].role == Role.USER:
                 excess_tokens = estimated_tokens - max_prompt_tokens
                 excess_chars = excess_tokens * 4
-                original = messages[i].content
+                original = messages[i].content or ""
                 if len(original) > excess_chars + 200:
                     truncated = original[: len(original) - excess_chars]
                     messages[i] = Message(
@@ -258,7 +275,7 @@ class NativeOpenHandsAgent(ToolUsingAgent):
                 # still emitted before re-raising.
                 self._emit_turn_end(turns=1, error=True)
                 raise
-            content = self._strip_think_tags(result.get("content", ""))
+            content = self._strip_think_tags(result.get("content") or "")
             usage = result.get("usage", {})
             self._emit_turn_end(turns=1)
             return AgentResult(
@@ -315,7 +332,7 @@ class NativeOpenHandsAgent(ToolUsingAgent):
             for k in total_usage:
                 total_usage[k] += usage.get(k, 0)
 
-            content = result.get("content", "")
+            content = result.get("content") or ""
             # Strip think tags so they don't interfere with parsing
             content = self._strip_think_tags(content)
             last_content = content
