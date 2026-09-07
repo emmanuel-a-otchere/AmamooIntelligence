@@ -48,8 +48,8 @@ _HEADER_RE = re.compile(r"^(#{1,6})\s+(.+?)\s*$")
 class MdChunk:
     """A markdown chunk annotated with its header breadcrumb."""
 
-    content: str           # chunk body text (with breadcrumb prefix)
-    source: str            # originating file
+    content: str  # chunk body text (with breadcrumb prefix)
+    source: str  # originating file
     # e.g. "macOS Installation Guide > Step-by-Step > Step 6 — Install llama.cpp"
     breadcrumb: str
     start_line: int = 0
@@ -205,8 +205,11 @@ def chunk_markdown(
                 )
             )
             # Carry overlap tail into the next window
-            tail = " ".join(chunk_body.split()[-paragraph_overlap_tokens:]) \
-                if paragraph_overlap_tokens > 0 else ""
+            tail = (
+                " ".join(chunk_body.split()[-paragraph_overlap_tokens:])
+                if paragraph_overlap_tokens > 0
+                else ""
+            )
             window_paragraphs = [tail] if tail else []
             window_tokens = len(tail.split())
             window_chars = len(tail)
@@ -226,7 +229,8 @@ def chunk_markdown(
                 )
                 if char_bound:
                     step_chars = max(
-                        1, max_section_chars - (paragraph_overlap_tokens * 8),
+                        1,
+                        max_section_chars - (paragraph_overlap_tokens * 8),
                     )
                     for i in range(0, len(para), step_chars):
                         piece = para[i : i + max_section_chars]
@@ -243,9 +247,7 @@ def chunk_markdown(
                 else:
                     step = max(1, max_section_tokens - paragraph_overlap_tokens)
                     for i in range(0, len(p_tokens), step):
-                        window_content = " ".join(
-                            p_tokens[i : i + max_section_tokens]
-                        )
+                        window_content = " ".join(p_tokens[i : i + max_section_tokens])
                         # Safety: truncate if still over char cap
                         if len(window_content) > max_section_chars:
                             window_content = window_content[:max_section_chars]
@@ -296,12 +298,12 @@ _NORM_NONALPHA_RE = re.compile(r"[^a-z0-9\s]+")
 class DuplicateGroup:
     """A cluster of chunks judged to be near-duplicates of each other."""
 
-    kept_index: int                   # surviving chunk's index in the input list
+    kept_index: int  # surviving chunk's index in the input list
     kept_source: str
     dropped_indices: List[int] = field(default_factory=list)
     dropped_sources: List[str] = field(default_factory=list)
-    distinct_files: int = 0           # # of unique source files in the group
-    sample_text: str = ""             # ~120-char preview of the duplicated content
+    distinct_files: int = 0  # # of unique source files in the group
+    sample_text: str = ""  # ~120-char preview of the duplicated content
 
 
 @dataclass(slots=True)
@@ -550,6 +552,7 @@ class DenseMemory(MemoryBackend):
     """
 
     backend_id = "dense"
+    _COMPACTION_TOMBSTONE_RATIO = 0.25
 
     def __init__(self, embedder: Optional[Embedder] = None) -> None:
         self._embedder: Optional[Embedder] = embedder
@@ -559,6 +562,8 @@ class DenseMemory(MemoryBackend):
         self._sources: List[str] = []
         self._metadatas: List[Dict[str, Any]] = []
         self._doc_ids: List[str] = []
+        self._active: List[bool] = []
+        self._live_count = 0
         # id -> index; lets us delete in O(1) for lookups
         self._id_to_index: Dict[str, int] = {}
         self._lock = threading.Lock()
@@ -581,7 +586,9 @@ class DenseMemory(MemoryBackend):
     ) -> str:
         """Embed and store one document. Returns its id."""
         return self.store_many(
-            [content], sources=[source], metadatas=[metadata or {}],
+            [content],
+            sources=[source],
+            metadatas=[metadata or {}],
         )[0]
 
     def store_many(
@@ -612,15 +619,46 @@ class DenseMemory(MemoryBackend):
                 self._matrix = vectors
             else:
                 self._matrix = np.concatenate([self._matrix, vectors], axis=0)
-            for i, (c, s, m, doc_id) in enumerate(
-                zip(contents, sources, metadatas, new_ids),
-            ):
+            for c, s, m, doc_id in zip(contents, sources, metadatas, new_ids):
                 self._contents.append(c)
                 self._sources.append(s)
                 self._metadatas.append(dict(m))
                 self._doc_ids.append(doc_id)
+                self._active.append(True)
                 self._id_to_index[doc_id] = len(self._contents) - 1
+                self._live_count += 1
         return new_ids
+
+    def _compact_if_needed(self) -> None:
+        """Drop soft-deleted rows once the tombstone ratio grows too large."""
+        if self._matrix is None or not self._contents:
+            return
+        dead_count = len(self._contents) - self._live_count
+        if dead_count == 0:
+            return
+        if dead_count / len(self._contents) < self._COMPACTION_TOMBSTONE_RATIO:
+            return
+
+        keep = [i for i, is_live in enumerate(self._active) if is_live]
+        if not keep:
+            self._matrix = None
+            self._contents.clear()
+            self._sources.clear()
+            self._metadatas.clear()
+            self._doc_ids.clear()
+            self._active.clear()
+            self._id_to_index.clear()
+            self._live_count = 0
+            return
+
+        self._matrix = self._matrix[keep]
+        self._contents = [self._contents[i] for i in keep]
+        self._sources = [self._sources[i] for i in keep]
+        self._metadatas = [dict(self._metadatas[i]) for i in keep]
+        self._doc_ids = [self._doc_ids[i] for i in keep]
+        self._active = [True] * len(self._contents)
+        self._id_to_index = {doc_id: idx for idx, doc_id in enumerate(self._doc_ids)}
+        self._live_count = len(self._contents)
 
     def retrieve(
         self,
@@ -646,18 +684,28 @@ class DenseMemory(MemoryBackend):
             sources = list(self._sources)
             metadatas = [dict(m) for m in self._metadatas]
             doc_ids = list(self._doc_ids)
+            active = list(self._active)
 
         if matrix_snapshot is None or matrix_snapshot.shape[0] == 0:
             return []
 
+        live_count = sum(active)
+        if live_count == 0:
+            return []
+
         emb = self._get_embedder()
         q_vec = emb.embed([query])  # shape (1, dim), normalized
-        # Single matrix-vector mult
-        scores = matrix_snapshot @ q_vec[0]  # shape (n,)
+        # Compute against the bounded physical matrix, then mask tombstoned
+        # scores in-place. Advanced row indexing would copy an O(n * dim)
+        # active matrix on every query; compaction keeps the extra dot-product
+        # work below the named tombstone threshold without that allocation.
+        scores = matrix_snapshot @ q_vec[0]  # shape (n_physical,)
+        active_mask = np.asarray(active, dtype=bool)
+        scores[~active_mask] = -np.inf
 
         # Top-k via argpartition then sort
         n = scores.shape[0]
-        k = min(top_k, n)
+        k = min(top_k, live_count)
         if k <= 0:
             return []
         if k < n:
@@ -681,23 +729,15 @@ class DenseMemory(MemoryBackend):
         return results
 
     def delete(self, doc_id: str) -> bool:
-        """Remove a document by id. Returns True if it existed."""
-        import numpy as np
-
+        """Soft-delete a document by id. Returns True if it existed."""
         with self._lock:
-            idx = self._id_to_index.pop(doc_id, None)
-            if idx is None:
+            idx = self._id_to_index.get(doc_id)
+            if idx is None or not self._active[idx]:
                 return False
-            # Remove row from matrix
-            self._matrix = np.delete(self._matrix, idx, axis=0)
-            self._contents.pop(idx)
-            self._sources.pop(idx)
-            self._metadatas.pop(idx)
-            self._doc_ids.pop(idx)
-            # Rebuild id -> index for entries after the removed one
-            for did, i in list(self._id_to_index.items()):
-                if i > idx:
-                    self._id_to_index[did] = i - 1
+            self._active[idx] = False
+            self._id_to_index.pop(doc_id, None)
+            self._live_count -= 1
+            self._compact_if_needed()
         return True
 
     def clear(self) -> None:
@@ -708,12 +748,14 @@ class DenseMemory(MemoryBackend):
             self._sources.clear()
             self._metadatas.clear()
             self._doc_ids.clear()
+            self._active.clear()
             self._id_to_index.clear()
+            self._live_count = 0
 
     def count(self) -> int:
         """Number of stored documents."""
         with self._lock:
-            return len(self._contents)
+            return self._live_count
 
 
 __all__ = [
